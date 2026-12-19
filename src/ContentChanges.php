@@ -10,12 +10,12 @@ namespace Tangible\ContentChanges;
  */
 final class ContentChanges {
 
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
 
   /** Posts loaded and delivered per chunk, so a huge term edit doesn't hold every post at once. */
   const CHUNK = 200;
 
-  /** @var array<string, array{post_types: callable, visibility: string, meta: callable, on_change: callable, on_remove: ?callable}> */
+  /** @var array<string, array{post_types: callable, visibility: string, meta: callable, term_meta: callable, on_change: callable, on_remove: ?callable}> */
   private static $consumers = [];
 
   /** @var Collector|null */
@@ -38,8 +38,13 @@ final class ContentChanges {
    *                                                  any key except core's noise. false: none
    *                                                  (meta-only changes are ignored). A list of
    *                                                  keys, or callable( string $key, int $post_id ): bool.
+   *   @type null|false|string[]|callable $term_meta  Which term meta changes reach the posts that
+   *                                                  carry the term. false (default): none. null:
+   *                                                  any key. A list of keys, or
+   *                                                  callable( string $key, string $taxonomy ): bool.
    *   @type callable                     $on_change  Required. Receives array<int, array{reasons:
-   *                                                  string[], meta_keys: string[]}> keyed by
+   *                                                  string[], meta_keys: string[], taxonomies:
+   *                                                  string[], term_meta_keys: string[]}> keyed by
    *                                                  post ID. Can be called more than once per
    *                                                  request (in chunks).
    *   @type callable|null                $on_remove  Receives int[] of post IDs to drop.
@@ -81,12 +86,15 @@ final class ContentChanges {
    * during bulk work once 500 changes are pending. Call it yourself in a long WP-CLI command.
    */
   public static function flush(): void {
-    $pending = self::collector()->take();
-    if ( ! $pending || ! self::$consumers ) {
+    $pending   = self::collector()->take();
+    $term_meta = self::collector()->take_term_meta();
+    if ( ( ! $pending && ! $term_meta ) || ! self::$consumers ) {
       return;
     }
 
-    self::quietly( function () use ( $pending ) {
+    self::quietly( function () use ( $pending, $term_meta ) {
+      $pending = self::fan_out_term_meta( $pending, $term_meta );
+
       foreach ( array_chunk( $pending, self::CHUNK, true ) as $chunk ) {
         $posts = self::load( array_keys( $chunk ) );
 
@@ -175,6 +183,57 @@ final class ContentChanges {
     return $posts;
   }
 
+  /**
+   * Term meta changes become changes to the posts that carry the term, but only for terms with a
+   * key some consumer wants: the posts are looked up only then.
+   *
+   * @param array<int, array> $pending
+   * @param array<int, array{taxonomy: string, keys: string[]}> $term_meta
+   * @return array<int, array>
+   */
+  private static function fan_out_term_meta( array $pending, array $term_meta ): array {
+    foreach ( $term_meta as $term_id => $change ) {
+      $wanted = false;
+      foreach ( self::$consumers as $consumer ) {
+        foreach ( $change['keys'] as $key ) {
+          if ( call_user_func( $consumer['term_meta'], $key, $change['taxonomy'] ) ) {
+            $wanted = true;
+            break 2;
+          }
+        }
+      }
+      if ( ! $wanted ) {
+        continue;
+      }
+
+      $ids = get_objects_in_term( (int) $term_id, $change['taxonomy'] );
+      if ( is_wp_error( $ids ) ) {
+        continue;
+      }
+
+      foreach ( $ids as $post_id ) {
+        $post_id = (int) $post_id;
+        if ( ! isset( $pending[ $post_id ] ) ) {
+          $pending[ $post_id ] = [
+            'reasons'       => [],
+            'meta_keys'     => [],
+            'taxonomies'    => [],
+            'was_public'    => false,
+            'deleted'       => false,
+            'post_type'     => null,
+            'previous_type' => null,
+          ];
+        }
+        if ( ! in_array( 'term_meta', $pending[ $post_id ]['reasons'], true ) ) {
+          $pending[ $post_id ]['reasons'][] = 'term_meta';
+        }
+        $pending[ $post_id ]['term_meta'][] = $change;
+      }
+    }
+
+    return $pending;
+  }
+
   private static function deliver( string $id, array $consumer, array $pending, array $posts ): void {
     try {
       $types   = (array) call_user_func( $consumer['post_types'] );
@@ -209,25 +268,49 @@ final class ContentChanges {
           }
         ) );
 
+        // Term meta this consumer wants, and the taxonomies it came from.
+        $taxonomies     = $entry['taxonomies'] ?? [];
+        $term_meta_keys = [];
+        foreach ( $entry['term_meta'] ?? [] as $change ) {
+          foreach ( $change['keys'] as $key ) {
+            if ( call_user_func( $consumer['term_meta'], $key, $change['taxonomy'] ) ) {
+              $term_meta_keys[ $key ] = true;
+              $taxonomies[]           = $change['taxonomy'];
+            }
+          }
+        }
+        $term_meta_keys = array_keys( $term_meta_keys );
+        $taxonomies     = array_values( array_unique( $taxonomies ) );
+
         $reasons = $entry['reasons'];
         if ( ! $meta_keys ) {
           $reasons = array_values( array_diff( $reasons, [ 'meta' ] ) );
+        }
+        if ( ! $term_meta_keys ) {
+          $reasons = array_values( array_diff( $reasons, [ 'term_meta' ] ) );
         }
         if ( ! $reasons ) {
           continue; // Only meta this consumer ignores.
         }
 
+        $change = [
+          'reasons'        => $reasons,
+          'meta_keys'      => $meta_keys,
+          'taxonomies'     => $taxonomies,
+          'term_meta_keys' => $term_meta_keys,
+        ];
+
         if ( $any ) {
           if ( $gone ) {
             $removed[] = $post_id;
           } elseif ( $post->post_status !== 'auto-draft' ) {
-            $changes[ $post_id ] = [ 'reasons' => $reasons, 'meta_keys' => $meta_keys ];
+            $changes[ $post_id ] = $change;
           }
           continue;
         }
 
         if ( ! $gone && Visibility::is_public( $post ) ) {
-          $changes[ $post_id ] = [ 'reasons' => $reasons, 'meta_keys' => $meta_keys ];
+          $changes[ $post_id ] = $change;
         } elseif ( $entry['was_public'] ) {
           $removed[] = $post_id;
         }
@@ -286,28 +369,42 @@ final class ContentChanges {
     $visibility = $args['visibility'] ?? 'public';
     self::assert_visibility( $visibility );
 
-    $meta = array_key_exists( 'meta', $args ) ? $args['meta'] : null;
-
-    if ( $meta === null ) {
-      $meta = '__return_true';
-    } elseif ( $meta === false ) {
-      $meta = '__return_false';
-    } elseif ( is_array( $meta ) && array_filter( $meta, 'is_string' ) === $meta ) {
-      $keys = $meta;
-      $meta = function ( $key ) use ( $keys ) {
-        return in_array( $key, $keys, true );
-      };
-    } elseif ( ! is_callable( $meta ) ) {
-      throw new \InvalidArgumentException( 'ContentChanges::watch(): meta is null, false, a list of keys or a callable.' );
-    }
+    $meta      = self::key_filter( array_key_exists( 'meta', $args ) ? $args['meta'] : null, 'meta' );
+    $term_meta = self::key_filter( array_key_exists( 'term_meta', $args ) ? $args['term_meta'] : false, 'term_meta' );
 
     return [
       'post_types' => $post_types,
       'visibility' => $visibility,
       'meta'       => $meta,
+      'term_meta'  => $term_meta,
       'on_change'  => $args['on_change'],
       'on_remove'  => isset( $args['on_remove'] ) && is_callable( $args['on_remove'] ) ? $args['on_remove'] : null,
     ];
+  }
+
+  /**
+   * null: every key. false: none. A list of keys. Or a callable deciding per key.
+   *
+   * @param mixed $filter
+   */
+  private static function key_filter( $filter, string $name ): callable {
+    if ( $filter === null ) {
+      return '__return_true';
+    }
+    if ( $filter === false ) {
+      return '__return_false';
+    }
+    if ( is_array( $filter ) && array_filter( $filter, 'is_string' ) === $filter ) {
+      $keys = $filter;
+      return function ( $key ) use ( $keys ) {
+        return in_array( $key, $keys, true );
+      };
+    }
+    if ( is_callable( $filter ) ) {
+      return $filter;
+    }
+
+    throw new \InvalidArgumentException( "ContentChanges::watch(): {$name} is null, false, a list of keys or a callable." );
   }
 
   private static function assert_visibility( $visibility ): void {
