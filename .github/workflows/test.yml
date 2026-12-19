@@ -1,0 +1,44 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  phpunit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php: '7.4'
+            wordpress: '7.1.*'
+          - php: '8.3'
+            wordpress: '7.2.*'
+    services:
+      mysql:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: wp_content_changes_test
+        ports: ['3306:3306']
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mysqli
+          coverage: none
+      - name: Install, on the matrix's WordPress
+        # Resolved for this job's PHP, not the lock's.
+        run: |
+          composer require --dev --no-update "roots/wordpress-no-content:${{ matrix.wordpress }}" "wp-phpunit/wp-phpunit:${{ matrix.wordpress }}"
+          composer update --no-interaction --no-progress
+      - name: PHPUnit
+        env:
+          WP_TESTS_DB_HOST: 127.0.0.1:3306
+          WP_TESTS_DB_USER: root
+          WP_TESTS_DB_PASSWORD: root
+        run: composer test

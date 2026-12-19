@@ -29,6 +29,9 @@ core hooks ──► Collector ──(end of shutdown, or at 500 pending)──�
 | Meta only (ACF, Woo stock, imports), including `delete_post_meta_by_key()` | `added_`, `updated_` and `deleted_post_meta`, plus `delete_post_metadata` | `meta`, plus `meta_keys` |
 | A post gains or loses a term | `added_term_relationship`, `deleted_term_relationships` | `terms` |
 | A term's name, slug or parent changes, or it's deleted, so every post carrying it | `edit_terms` / `edited_term`, `delete_term` | `term_edited`, `term_deleted` |
+| A term's meta changes (ACF fields on a term, say), so every post carrying it. Only for consumers that ask (`term_meta`), and the posts are looked up only then | `added_`, `updated_` and `deleted_term_meta` | `term_meta`, plus `term_meta_keys` |
+
+Changes that come from a term (`terms`, `term_edited`, `term_deleted`, `term_meta`) name its taxonomy in `taxonomies`.
 
 Ignored as noise: core's edit bookkeeping (`_edit_lock`, `_edit_last`, trash meta) and the oEmbed cache (`_oembed_*`), which WordPress writes while rendering, including on visitors' page views. A term edit that only changes the description doesn't fan out.
 
@@ -45,8 +48,9 @@ ContentChanges::watch( 'my-plugin', [
   'post_types' => [ 'post', 'page' ],      // or a closure / invokable object, read at each flush
   'visibility' => 'public',                // 'public' (default) | 'any'
   'meta'       => null,                    // null: any key | false: none | [ 'keys' ] | fn( $key, $post_id ): bool
+  'term_meta'  => false,                   // false (default): none | null: any key | [ 'keys' ] | fn( $key, $taxonomy ): bool
   'on_change'  => function ( array $changes ) {
-    // [ 123 => [ 'reasons' => [ 'saved', 'terms' ], 'meta_keys' => [] ], ... ]
+    // [ 123 => [ 'reasons' => [ 'saved', 'terms' ], 'meta_keys' => [], 'taxonomies' => [ 'category' ], 'term_meta_keys' => [] ], ... ]
     // Can arrive in several chunks. Queue the work if it's slow: this runs at shutdown,
     // in the editor's save request.
   },
@@ -105,5 +109,5 @@ Override the database with `WP_TESTS_DB_NAME`, `WP_TESTS_DB_USER`, `WP_TESTS_DB_
 
 - **Site-wide changes** (menus, options, permalink structure). They mean something different to each consumer, so each consumer watches its own for now.
 - **Term hierarchies:** a parent term's slug change isn't cascaded to posts in its child terms, which matters only for `%category%` permalinks.
-- **Comments, users, term meta, sticky posts.**
+- **Comments, users, sticky posts.**
 - **Multisite:** it works per site and hasn't been tested across a network.

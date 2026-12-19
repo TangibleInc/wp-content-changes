@@ -35,9 +35,17 @@ final class Collector {
   const MAX_DEPTH = 20;
 
   /**
-   * @var array<int, array{reasons: array<string,true>, meta_keys: array<string,true>, was_public: bool, deleted: bool, post_type: ?string, previous_type: ?string}>
+   * @var array<int, array{reasons: array<string,true>, meta_keys: array<string,true>, taxonomies: array<string,true>, was_public: bool, deleted: bool, post_type: ?string, previous_type: ?string}>
    */
   private $pending = [];
+
+  /**
+   * Term meta that changed, by term. Fanned out to the term's posts at flush, and only for the
+   * keys some consumer asked for (`term_meta`), so a busy counter in term meta costs nothing.
+   *
+   * @var array<int, array{taxonomy: string, keys: array<string,true>}>
+   */
+  private $term_meta = [];
 
   /** @var int */
   private $paused = 0;
@@ -69,6 +77,9 @@ final class Collector {
     add_action( 'edit_terms', [ $this, 'on_before_edit_term' ], 10, 2 );
     add_action( 'edited_term', [ $this, 'on_edited_term' ], 10, 3 );
     add_action( 'delete_term', [ $this, 'on_delete_term' ], 10, 5 );
+    add_action( 'added_term_meta', [ $this, 'on_term_meta' ], 10, 3 );
+    add_action( 'updated_term_meta', [ $this, 'on_term_meta' ], 10, 3 );
+    add_action( 'deleted_term_meta', [ $this, 'on_term_meta' ], 10, 3 );
     // Last, so changes other shutdown callbacks make are still handed over.
     add_action( 'shutdown', [ ContentChanges::class, 'flush_all' ], PHP_INT_MAX, 0 );
   }
@@ -201,7 +212,7 @@ final class Collector {
    */
   public function on_terms_changed( $object_id, $tt_ids, $taxonomy ): void {
     if ( self::is_post_taxonomy( $taxonomy ) ) {
-      $this->note( (int) $object_id, 'terms', false );
+      $this->note( (int) $object_id, 'terms', false, null, (string) $taxonomy );
     }
   }
 
@@ -236,7 +247,7 @@ final class Collector {
     }
 
     foreach ( $ids as $id ) {
-      $this->note( (int) $id, 'term_edited', false );
+      $this->note( (int) $id, 'term_edited', false, null, (string) $taxonomy );
     }
   }
 
@@ -246,8 +257,29 @@ final class Collector {
     }
 
     foreach ( (array) $object_ids as $id ) {
-      $this->note( (int) $id, 'term_deleted', false );
+      $this->note( (int) $id, 'term_deleted', false, null, (string) $taxonomy );
     }
+  }
+
+  /**
+   * A term's meta changed (ACF fields on a term, a plugin's own term settings). Which posts that
+   * reaches is decided at flush, per consumer: see ContentChanges' `term_meta`.
+   */
+  public function on_term_meta( $meta_id, $term_id, $meta_key ): void {
+    $term_id = (int) $term_id;
+    if ( $this->paused || $term_id <= 0 ) {
+      return;
+    }
+
+    $term = get_term( $term_id );
+    if ( ! $term instanceof \WP_Term || ! self::is_post_taxonomy( $term->taxonomy ) ) {
+      return;
+    }
+
+    if ( ! isset( $this->term_meta[ $term_id ] ) ) {
+      $this->term_meta[ $term_id ] = [ 'taxonomy' => $term->taxonomy, 'keys' => [] ];
+    }
+    $this->term_meta[ $term_id ]['keys'][ (string) $meta_key ] = true;
   }
 
   // State.
@@ -261,13 +293,29 @@ final class Collector {
   }
 
   public function has_pending(): bool {
-    return (bool) $this->pending;
+    return $this->pending || $this->term_meta;
+  }
+
+  /**
+   * Hands over the term meta changes collected so far.
+   *
+   * @return array<int, array{taxonomy: string, keys: string[]}> By term ID.
+   */
+  public function take_term_meta(): array {
+    $taken           = $this->term_meta;
+    $this->term_meta = [];
+
+    foreach ( $taken as $term_id => $entry ) {
+      $taken[ $term_id ]['keys'] = array_keys( $entry['keys'] );
+    }
+
+    return $taken;
   }
 
   /**
    * Hands over everything collected so far and starts afresh.
    *
-   * @return array<int, array{reasons: string[], meta_keys: string[], was_public: bool, deleted: bool, post_type: ?string, previous_type: ?string}>
+   * @return array<int, array{reasons: string[], meta_keys: string[], taxonomies: string[], was_public: bool, deleted: bool, post_type: ?string, previous_type: ?string}>
    */
   public function take(): array {
     $taken         = $this->pending;
@@ -275,7 +323,8 @@ final class Collector {
 
     foreach ( $taken as $id => $entry ) {
       $taken[ $id ]['reasons']   = array_keys( $entry['reasons'] );
-      $taken[ $id ]['meta_keys'] = array_keys( $entry['meta_keys'] );
+      $taken[ $id ]['meta_keys']  = array_keys( $entry['meta_keys'] );
+      $taken[ $id ]['taxonomies'] = array_keys( $entry['taxonomies'] );
     }
 
     return $taken;
@@ -283,7 +332,7 @@ final class Collector {
 
   // Helpers.
 
-  private function note( int $id, string $reason, bool $was_public, ?string $meta_key = null ): void {
+  private function note( int $id, string $reason, bool $was_public, ?string $meta_key = null, ?string $taxonomy = null ): void {
     if ( $this->paused || $id <= 0 ) {
       return;
     }
@@ -292,6 +341,7 @@ final class Collector {
       $this->pending[ $id ] = [
         'reasons'       => [],
         'meta_keys'     => [],
+        'taxonomies'    => [],
         'was_public'    => false,
         'deleted'       => false,
         'post_type'     => null,
@@ -307,6 +357,9 @@ final class Collector {
 
     if ( $meta_key !== null ) {
       $entry['meta_keys'][ $meta_key ] = true;
+    }
+    if ( $taxonomy !== null ) {
+      $entry['taxonomies'][ $taxonomy ] = true;
     }
   }
 

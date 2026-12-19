@@ -255,6 +255,117 @@ class ContentChangesTest extends WP_UnitTestCase {
     $this->assertContains( 'term_deleted', $this->seen()['changes'][ $id ]['reasons'] );
   }
 
+  public function test_term_changes_say_which_taxonomy(): void {
+    $term = self::factory()->term->create( [ 'taxonomy' => 'post_tag', 'name' => 'Old' ] );
+    $id   = self::factory()->post->create();
+    $this->reset_seen();
+
+    wp_set_object_terms( $id, [ $term ], 'post_tag' );
+    $this->assertSame( [ 'post_tag' ], $this->seen()['changes'][ $id ]['taxonomies'] );
+    $this->reset_seen();
+
+    wp_update_term( $term, 'post_tag', [ 'name' => 'New' ] );
+    $seen = $this->seen()['changes'][ $id ];
+    $this->assertSame( [ 'term_edited' ], $seen['reasons'] );
+    $this->assertSame( [ 'post_tag' ], $seen['taxonomies'] );
+  }
+
+  public function test_a_plain_save_names_no_taxonomy_and_no_term_meta(): void {
+    $id = self::factory()->post->create();
+    $this->reset_seen();
+
+    wp_update_post( [ 'ID' => $id, 'post_title' => 'Renamed' ] );
+
+    $change = $this->seen()['changes'][ $id ];
+    $this->assertSame( [], $change['taxonomies'] );
+    $this->assertSame( [], $change['term_meta_keys'] );
+  }
+
+  public function test_term_meta_is_ignored_unless_asked_for(): void {
+    $term = self::factory()->term->create( [ 'taxonomy' => 'category' ] );
+    $id   = self::factory()->post->create( [ 'post_category' => [ $term ] ] );
+    $this->reset_seen();
+
+    update_term_meta( $term, 'colour', 'green' );
+
+    $this->assertSame( [], $this->seen()['changes'], 'term_meta defaults to false: no fan-out.' );
+  }
+
+  public function test_term_meta_a_consumer_asks_for_reaches_the_terms_public_posts(): void {
+    $this->watch( 'b', [ 'post_types' => [ 'post' ], 'term_meta' => [ 'colour' ] ] );
+    $term      = self::factory()->term->create( [ 'taxonomy' => 'category' ] );
+    $public    = self::factory()->post->create( [ 'post_category' => [ $term ] ] );
+    $protected = self::factory()->post->create( [ 'post_category' => [ $term ], 'post_password' => 'secret' ] );
+    $this->reset_seen();
+
+    // An ACF-style edit: the term's name stays, its meta changes.
+    update_term_meta( $term, 'colour', 'green' );
+    update_term_meta( $term, 'counter', 3 );
+
+    $seen = $this->seen( 'b' );
+    $this->assertSame( [ $public ], array_keys( $seen['changes'] ) );
+    $this->assertSame( [ 'term_meta' ], $seen['changes'][ $public ]['reasons'] );
+    $this->assertSame( [ 'colour' ], $seen['changes'][ $public ]['term_meta_keys'] );
+    $this->assertSame( [ 'category' ], $seen['changes'][ $public ]['taxonomies'] );
+    $this->assertSame( [], $this->seen( 'a' )['changes'], 'The other consumer did not ask.' );
+  }
+
+  public function test_term_meta_nobody_wants_never_looks_up_posts(): void {
+    $this->watch( 'b', [ 'post_types' => [ 'post' ], 'term_meta' => [ 'colour' ] ] );
+    $term = self::factory()->term->create( [ 'taxonomy' => 'category' ] );
+    self::factory()->post->create( [ 'post_category' => [ $term ] ] );
+    $this->reset_seen();
+
+    global $wpdb;
+    $before = $wpdb->num_queries;
+    update_term_meta( $term, 'counter', 4 );
+    $queries_for_update = $wpdb->num_queries - $before;
+
+    $before = $wpdb->num_queries;
+    $seen   = $this->seen( 'b' );
+    $this->assertSame( [], $seen['changes'] );
+    $this->assertSame( 0, $wpdb->num_queries - $before, 'No consumer wants "counter": the flush queries nothing.' );
+    $this->assertGreaterThan( 0, $queries_for_update );
+  }
+
+  public function test_term_meta_callable_gets_the_key_and_taxonomy(): void {
+    $asked = [];
+    $this->watch( 'b', [
+      'post_types' => [ 'post' ],
+      'term_meta'  => function ( $key, $taxonomy ) use ( &$asked ) {
+        $asked[] = [ $key, $taxonomy ];
+        return $taxonomy === 'post_tag';
+      },
+    ] );
+    $tag = self::factory()->term->create( [ 'taxonomy' => 'post_tag' ] );
+    $cat = self::factory()->term->create( [ 'taxonomy' => 'category' ] );
+    $id  = self::factory()->post->create( [ 'post_category' => [ $cat ] ] );
+    wp_set_object_terms( $id, [ $tag ], 'post_tag' );
+    $this->reset_seen();
+    $asked = [];
+
+    update_term_meta( $cat, 'colour', 'red' );
+    $this->assertSame( [], $this->seen( 'b' )['changes'] );
+
+    update_term_meta( $tag, 'colour', 'red' );
+    $this->assertSame( [ 'term_meta' ], $this->seen( 'b' )['changes'][ $id ]['reasons'] );
+    $this->assertContains( [ 'colour', 'category' ], $asked );
+    $this->assertContains( [ 'colour', 'post_tag' ], $asked );
+  }
+
+  public function test_term_meta_while_quiet_is_not_recorded(): void {
+    $this->watch( 'b', [ 'post_types' => [ 'post' ], 'term_meta' => null ] );
+    $term = self::factory()->term->create( [ 'taxonomy' => 'category' ] );
+    self::factory()->post->create( [ 'post_category' => [ $term ] ] );
+    $this->reset_seen();
+
+    ContentChanges::quietly( function () use ( $term ) {
+      update_term_meta( $term, 'colour', 'blue' );
+    } );
+
+    $this->assertSame( [], $this->seen( 'b' )['changes'] );
+  }
+
   // Attachments.
 
   public function test_attachments_are_seen(): void {
