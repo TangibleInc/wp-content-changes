@@ -76,13 +76,20 @@ $page = ContentChanges::batch( [ 'post', 'page' ], $after_id, 200 );
 foreach ( ContentChanges::each( [ 'post' ] ) as $ids ) { ... }
 ```
 
+Both take a last `$visibility` argument, `'public'` (default) or `'any'`, with the same meaning as in `watch()`. `each()` takes a page size (default 200) before it.
+
 Pages are keyed on ID (`ID > $after`), never OFFSET, so deletes during a run never cause skips. A page can return fewer IDs than the limit (non-public posts are filtered out) and still have a `next`.
 
 ### Other
 
+- **`ContentChanges::unwatch( $id )`** stops a consumer: from the next flush on, it hears nothing.
 - **`ContentChanges::quietly( fn )`** runs a callable without recording its changes. The pause is global, so other consumers don't see those writes either.
 - **`ContentChanges::flush()`** hands over now. Use it in long WP-CLI commands. It also happens on its own once 500 changes are pending, at the end of a top-level save (never in the middle of a nested one), and finally at the very end of `shutdown`.
 - **`ContentChanges::is_public( $post )`** applies the visibility rule above.
+
+### Hooks
+
+- **`tangible_content_changes_error`** (action): `( \Throwable $error, string $consumer_id )`. Fires when a consumer's `on_change` or `on_remove` throws. The save and the other consumers carry on. With `WP_DEBUG`, the error is also written to the error log.
 
 ## Bundling
 
